@@ -6,10 +6,10 @@ usage()
 {
     cat << USAGE >&2
 Brug (Interaktiv):
-    ./bind9-master-slave.sh
+    sudo ./bind9-install.sh
 
 Brug (Direkte flags):
-    ./bind9-master-slave.sh --mode <master|slave> --zone <domæne> [yderligere parametre]
+    sudo ./bind9-install.sh --mode <master|slave> --zone <domæne> [yderligere parametre]
 
 Parametre:
     --mode master    --zone <domæne> --slave-ip <IP>      Opsæt som Master server
@@ -18,6 +18,13 @@ Parametre:
 USAGE
     exit 1
 }
+
+# KRÆV ROOT/SUDO MED DET SAMME
+if [[ $EUID -ne 0 ]]; then
+   echo "Fejl: Dette script SKAL køres med sudo!"
+   echo "Prøv: sudo $0"
+   exit 1
+fi
 
 # Parse parametre (hvis man sender dem med direkte)
 while [ "${1:-}" != "" ]; do
@@ -46,7 +53,6 @@ while [ "${1:-}" != "" ]; do
 done
 
 # --- INTERAKTIV SPØRGE-RUNDE ---
-# Hvis der ikke er givet parametre med fra start, spørger vi brugeren
 if [[ -z "$MODE" ]]; then
     echo "================================================================"
     echo "          Bind9 Master/Slave Auto-Installer"
@@ -56,15 +62,15 @@ if [[ -z "$MODE" ]]; then
     # Spørg om Mode
     while [[ "$MODE" != "master" && "$MODE" != "slave" ]]; do
         read -p "Skal denne server køre som [master] eller [slave]? " MODE
-        MODE=$(echo "$MODE" | tr '[:upper:]' '[:lower:]') # Gør til små bogstaver
+        MODE=$(echo "$MODE" | tr '[:upper:]' '[:lower:]')
     done
 
     # Spørg om Domæne
     while [[ -z "$DOMAIN" ]]; do
-        read -p "Indtast dit domænenavn (f.eks. mitdomaene.local): " DOMAIN
+        read -p "Indtast dit domænenavn (f.eks. labs04.com): " DOMAIN
     done
 
-    # Spørg om IPs baseret på den valgte rolle
+    # Spørg om IPs
     if [[ "$MODE" == "master" ]]; then
         while [[ -z "$SLAVE_IP" ]]; do
             read -p "Indtast IP-adressen på din kommende SLAVE-server: " SLAVE_IP
@@ -79,7 +85,6 @@ if [[ -z "$MODE" ]]; then
     echo "================================================================"
 fi
 
-# Dobbelt-tjek af validering (hvis scriptet blev kørt med ukomplette flags)
 if [[ "$MODE" == "master" && -z "$SLAVE_IP" ]]; then
     echo "Fejl: Master kræver en slave-IP."
     exit 1
@@ -89,19 +94,20 @@ if [[ "$MODE" == "slave" && -z "$MASTER_IP" ]]; then
     exit 1
 fi
 
-# Detekter distribution
+# Detekter distribution (Robust Trixie/Sid-safe version)
 DISTRO=""
 get_distro()
 {
     if [[ -e /etc/debian_version ]]; then
-        VERSION=$(cat /etc/debian_version | awk -F'.' '{print $1}')
-        [[ $VERSION -ge 10 ]] && DISTRO="debian" || DISTRO="debian-old"
+        # Vi tjekker bare om det er debian generelt i stedet for at lave fejlbarlig matematik på versionen
+        DISTRO="debian"
+    elif [[ -e /etc/lsb-release ]]; then 
+        DISTRO="ubuntu"
     fi
-    if [[ -e /etc/lsb-release ]]; then DISTRO="ubuntu"; fi
 }
 get_distro
 
-if [[ "$DISTRO" != "ubuntu" && "$DISTRO" != "debian" && "$DISTRO" != "debian-old" ]]; then
+if [[ "$DISTRO" != "ubuntu" && "$DISTRO" != "debian" ]]; then
     echo "Kun Ubuntu og Debian er understøttet."
     exit 1
 fi
@@ -109,22 +115,17 @@ fi
 # Installerer Bind9 pakker
 setup_bind9()
 {
-    case "$DISTRO" in
-        "debian-old" )
-            apt -y update && apt -y install bind9 procps resolvconf
-            sed -i 's/OPTIONS=.*/OPTIONS="-u bind -4"/' /etc/default/named
-            systemctl enable --now named-resolvconf
-            ;;
-        "ubuntu"|"debian" )
-            apt -y update && apt -y install bind9 bind9-dnsutils iproute2 resolvconf
-            if [[ -f /etc/default/named ]]; then
-                sed -i 's/OPTIONS=.*/OPTIONS="-4 -u bind"/' /etc/default/named
-            else
-                sed -i 's/OPTIONS=.*/OPTIONS="-4 -u bind"/' /etc/default/bind9
-            fi
-            systemctl enable --now bind9-resolvconf
-            ;;
-    esac
+    apt -y update && apt -y install bind9 bind9-dnsutils iproute2 resolvconf
+    
+    # Tjekker hvor konfigurationen ligger på nyere Debian/Ubuntu systemer
+    if [[ -f /etc/default/named ]]; then
+        sed -i 's/OPTIONS=.*/OPTIONS="-4 -u bind"/' /etc/default/named
+    elif [[ -f /etc/default/bind9 ]]; then
+        sed -i 's/OPTIONS=.*/OPTIONS="-4 -u bind"/' /etc/default/bind9
+    fi
+    
+    # Sørg for at enable servicen
+    systemctl enable --now bind9-resolvconf 2>/dev/null || systemctl enable --now named-resolvconf 2>/dev/null
 
     [[ ! -d "$ZONES_PATH" ]] && mkdir -p $ZONES_PATH && chown bind:bind $ZONES_PATH
 
@@ -150,11 +151,7 @@ OCTR4=$(echo $IP | awk -F'.' '{print $4}')
 # Genstart Bind9 funktion
 restart_bind9()
 {
-    if [[ "$DISTRO" == "debian-old" ]]; then
-        systemctl restart named
-    else
-        systemctl restart bind9
-    fi
+    systemctl restart bind9 2>/dev/null || systemctl restart named
 }
 
 # --- MASTER KONFIGURATION ---
@@ -201,7 +198,7 @@ EOF
                           86400         ; Retry
                         2419200         ; Expire
                          604800 )       ; Negative Cache TTL
-; Navneservere (Både master og slave)
+; Navneservere
 @     IN      NS      ns1.$DOMAIN.
 @     IN      NS      ns2.$DOMAIN.
 
@@ -240,7 +237,6 @@ fi
 
 # --- SLAVE KONFIGURATION ---
 if [[ "$MODE" == "slave" ]]; then
-    # Da vi kører interaktivt, spørger vi direkte efter TSIG hemmeligheden
     echo "----------------------------------------------------------------"
     echo " For at synkronisere med Master, skal du bruge dens TSIG Secret."
     echo "----------------------------------------------------------------"
